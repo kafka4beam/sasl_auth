@@ -45,14 +45,16 @@ typedef struct {
     ErlNifPid controlling_process;
     ErlNifMutex* controller_lock;
     int mech_set;
+    int return_username;
 } sasl_state_t;
 
 // SASL connection nif resource
 static ErlNifResourceType* sasl_client_connection_nif_resource_type = NULL;
 static ErlNifResourceType* sasl_server_connection_nif_resource_type = NULL;
 
-static void destroy_resource(ErlNifEnv* UNUSED(env), sasl_state_t* state)
+static void destroy_resource(ErlNifEnv* UNUSED(env), void* obj)
 {
+    sasl_state_t* state = obj;
     if (state != NULL) {
         if (state->conn != NULL) {
             if (state->controller_lock != NULL) {
@@ -126,7 +128,7 @@ static void sasl_mutex_free(ErlNifMutex* mutex)
 
 static ErlNifResourceType* init_resource_type(ErlNifEnv* env, const char* name)
 {
-    return enif_open_resource_type(env, NULL, name, (ErlNifResourceDtor*)destroy_resource,
+    return enif_open_resource_type(env, NULL, name, destroy_resource,
         ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, NULL);
 }
 
@@ -213,21 +215,22 @@ static int sasl_cyrus_cb_getsimple(void* context, int id, const char** result, u
     return *result ? SASL_OK : SASL_FAIL;
 }
 
-static int sasl_auth_process_check(ErlNifEnv* env, sasl_state_t* state)
+// Only the controlling process can use or dispose of the connection after this check.
+static ERL_NIF_TERM check_connection(ErlNifEnv* env, sasl_state_t* state, const char* closed_error)
 {
-    int is_controlling_process;
     ErlNifPid current_process;
+    ERL_NIF_TERM ret = ATOM_OK;
 
     enif_self(env, &current_process);
-
     enif_mutex_lock(state->controller_lock);
-
-    is_controlling_process = enif_is_identical(
-        enif_make_pid(env, &current_process), enif_make_pid(env, &state->controlling_process));
-
+    if (enif_compare_pids(&current_process, &state->controlling_process) != 0) {
+        ret = enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    } else if (closed_error != NULL && state->conn == NULL) {
+        ret = ERROR_TUPLE(env, enif_make_tuple2(env, enif_make_int(env, SASL_BADPARAM),
+                                   str_to_bin(env, closed_error, strlen(closed_error))));
+    }
     enif_mutex_unlock(state->controller_lock);
-
-    return is_controlling_process;
+    return ret;
 }
 
 static ERL_NIF_TERM sasl_cli_new(ErlNifEnv* env, int UNUSED(argc), const ERL_NIF_TERM argv[])
@@ -322,8 +325,10 @@ static ERL_NIF_TERM sasl_list_mech(ErlNifEnv* env, int UNUSED(argc), const ERL_N
     if ((!enif_get_resource(
             env, argv[0], sasl_client_connection_nif_resource_type, (void**)&state))) {
         return enif_make_badarg(env);
-    } else if (!sasl_auth_process_check(env, state)) {
-        return enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    }
+    ERL_NIF_TERM check = check_connection(env, state, "Client connection is closed");
+    if (check != ATOM_OK) {
+        return check;
     }
 
     enif_mutex_lock(state->controller_lock);
@@ -350,8 +355,10 @@ static ERL_NIF_TERM sasl_cli_start(ErlNifEnv* env, int UNUSED(argc), const ERL_N
     if ((!enif_get_resource(
             env, argv[0], sasl_client_connection_nif_resource_type, (void**)&state))) {
         return enif_make_badarg(env);
-    } else if (!sasl_auth_process_check(env, state)) {
-        return enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    }
+    ERL_NIF_TERM check = check_connection(env, state, "Client connection is closed");
+    if (check != ATOM_OK) {
+        return check;
     }
 
     enif_mutex_lock(state->controller_lock);
@@ -380,8 +387,10 @@ static ERL_NIF_TERM sasl_cli_step(ErlNifEnv* env, int UNUSED(argc), const ERL_NI
     if ((!enif_get_resource(env, argv[0], sasl_client_connection_nif_resource_type, (void**)&state))
         || (!enif_inspect_binary(env, argv[1], &challenge))) {
         return enif_make_badarg(env);
-    } else if (!sasl_auth_process_check(env, state)) {
-        return enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    }
+    ERL_NIF_TERM check = check_connection(env, state, "Client connection is closed");
+    if (check != ATOM_OK) {
+        return check;
     }
 
     int result = 0;
@@ -392,7 +401,7 @@ static ERL_NIF_TERM sasl_cli_step(ErlNifEnv* env, int UNUSED(argc), const ERL_NI
 
     sasl_interact_t* interact = NULL;
 
-    if (state->mech_set && state->conn) {
+    if (state->mech_set) {
         challenge_in = copy_bin(challenge);
         if (challenge_in == NULL) {
             return ERROR_TUPLE(env, ATOM_OOM);
@@ -433,17 +442,16 @@ static ERL_NIF_TERM sasl_cli_done(ErlNifEnv* env, int UNUSED(argc), const ERL_NI
     if ((!enif_get_resource(
             env, argv[0], sasl_client_connection_nif_resource_type, (void**)&state))) {
         return enif_make_badarg(env);
-    } else if (!sasl_auth_process_check(env, state)) {
-        return enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    }
+    ERL_NIF_TERM check = check_connection(env, state, NULL);
+    if (check != ATOM_OK) {
+        return check;
     }
 
     enif_mutex_lock(state->controller_lock);
     sasl_dispose(&state->conn);
-    enif_mutex_unlock(state->controller_lock);
     state->conn = NULL;
-
-    enif_mutex_destroy(state->controller_lock);
-    state->controller_lock = NULL;
+    enif_mutex_unlock(state->controller_lock);
 
     enif_free(state->principal);
     state->principal = NULL;
@@ -463,10 +471,12 @@ static ERL_NIF_TERM sasl_srv_new(ErlNifEnv* env, int UNUSED(argc), const ERL_NIF
 {
     ErlNifBinary service, serverfqdn, principal;
     ERL_NIF_TERM return_state;
+    int return_username;
 
     if ((!enif_inspect_binary(env, argv[0], &service))
         || (!enif_inspect_binary(env, argv[1], &serverfqdn))
-        || (!enif_inspect_binary(env, argv[2], &principal))) {
+        || (!enif_inspect_binary(env, argv[2], &principal))
+        || !enif_get_int(env, argv[3], &return_username)) {
         return enif_make_badarg(env);
     }
 
@@ -479,6 +489,7 @@ static ERL_NIF_TERM sasl_srv_new(ErlNifEnv* env, int UNUSED(argc), const ERL_NIF
     }
 
     state->mech_set = 0;
+    state->return_username = return_username;
     if(serverfqdn.size == 1) {
         // null-terminate string, 1 means empty.
         // this means server hostname will be resolved from gethostname() later.
@@ -533,34 +544,50 @@ static ERL_NIF_TERM sasl_srv_new(ErlNifEnv* env, int UNUSED(argc), const ERL_NIF
     }
 }
 
+static ERL_NIF_TERM server_result(
+    ErlNifEnv* env, sasl_state_t* state, int code, const char* token, unsigned int token_len)
+{
+    if (code != SASL_OK && code != SASL_CONTINUE && code != SASL_INTERACT) {
+        return SASL_ERROR_TUPLE(env, state, code);
+    }
+
+    ERL_NIF_TERM out = str_to_bin(env, token_len ? token : "", token_len);
+    ERL_NIF_TERM status = enif_make_int(env, code);
+    if (code == SASL_OK && state->return_username) {
+        const void* username = NULL;
+        int result = sasl_getprop(state->conn, SASL_USERNAME, &username);
+        if (result != SASL_OK || username == NULL) {
+            return SASL_ERROR_TUPLE(env, state, result == SASL_OK ? SASL_NOTDONE : result);
+        }
+        return OK_TUPLE(
+            env, enif_make_tuple3(env, status, out, str_to_bin(env, username, strlen(username))));
+    }
+    return OK_TUPLE(env, enif_make_tuple2(env, status, out));
+}
+
 static ERL_NIF_TERM sasl_srv_start(ErlNifEnv* env, int UNUSED(argc), const ERL_NIF_TERM argv[])
 {
     sasl_state_t* state;
     ErlNifBinary clientin;
-    const char* serverout;
+    const char* serverout = NULL;
     unsigned int serveroutlen = 0;
 
     if ((!enif_get_resource(env, argv[0], sasl_server_connection_nif_resource_type, (void**)&state))
         || (!enif_inspect_binary(env, argv[1], &clientin))) {
         return enif_make_badarg(env);
-    } else if (!sasl_auth_process_check(env, state)) {
-        return enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    }
+    ERL_NIF_TERM check = check_connection(env, state, "Server connection is closed");
+    if (check != ATOM_OK) {
+        return check;
     }
     enif_mutex_lock(state->controller_lock);
 
     int result = sasl_server_start(state->conn, "GSSAPI",
         clientin.size > 0 ? (const char*)clientin.data : NULL, (unsigned int)clientin.size,
         &serverout, &serveroutlen);
-
+    state->mech_set = (result == SASL_CONTINUE || result == SASL_INTERACT);
+    ERL_NIF_TERM ret = server_result(env, state, result, serverout, serveroutlen);
     enif_mutex_unlock(state->controller_lock);
-
-    ERL_NIF_TERM ret;
-    if (SASL_CONTINUE == result) {
-        state->mech_set = 1;
-        ret = SASL_STEP_TUPLE(env, result, serverout, (unsigned long)serveroutlen);
-    } else {
-        ret = SASL_ERROR_TUPLE(env, state, result);
-    }
     return ret;
 }
 
@@ -568,47 +595,27 @@ static ERL_NIF_TERM sasl_srv_step(ErlNifEnv* env, int UNUSED(argc), const ERL_NI
 {
     ErlNifBinary challenge;
     sasl_state_t* state;
-    unsigned char* challenge_in = NULL;
-
-    if ((!enif_get_resource(env, argv[0], sasl_server_connection_nif_resource_type, (void**)&state))
-        || (!enif_inspect_binary(env, argv[1], &challenge))) {
+    if (!enif_get_resource(env, argv[0], sasl_server_connection_nif_resource_type, (void**)&state)
+        || !enif_inspect_binary(env, argv[1], &challenge)) {
         return enif_make_badarg(env);
-    } else if (!sasl_auth_process_check(env, state)) {
-        return enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    }
+    ERL_NIF_TERM check = check_connection(env, state, "Server connection is closed");
+    if (check != ATOM_OK) {
+        return check;
+    }
+    if (!state->mech_set) {
+        return ERROR_TUPLE(env,
+            enif_make_tuple2(env, enif_make_int(env, SASL_NOMECH),
+                str_to_bin(env, "No MECH set", sizeof("No MECH set") - 1)));
     }
 
-    int result = 0;
-    const char* out;
-    unsigned int outlen;
-    ERL_NIF_TERM ret;
-
-    if (state->mech_set && state->conn) {
-        challenge_in = copy_bin(challenge);
-        if (challenge_in == NULL) {
-            return ERROR_TUPLE(env, ATOM_OOM);
-        }
-        enif_mutex_lock(state->controller_lock);
-        result
-            = sasl_server_step(state->conn, challenge.size > 0 ? (const char*)challenge_in : NULL,
-                (unsigned int)challenge.size, &out, &outlen);
-
-        enif_mutex_unlock(state->controller_lock);
-
-        switch (result) {
-        case SASL_OK:
-            ret = SASL_STEP_TUPLE(env, result, out, (unsigned long)outlen);
-            break;
-        case SASL_CONTINUE:
-        case SASL_INTERACT:
-            ret = SASL_STEP_TUPLE(env, result, out, (unsigned long)outlen);
-            break;
-        default:
-            ret = SASL_ERROR_TUPLE(env, state, result);
-        }
-    } else {
-        ret = ERROR_TUPLE(
-            env, enif_make_tuple2(env, enif_make_int(env, -4), str_to_bin(env, "No MECH set", 12)));
-    }
+    const char* out = NULL;
+    unsigned int outlen = 0;
+    enif_mutex_lock(state->controller_lock);
+    int result = sasl_server_step(state->conn, challenge.size ? (const char*)challenge.data : NULL,
+        (unsigned int)challenge.size, &out, &outlen);
+    ERL_NIF_TERM ret = server_result(env, state, result, out, outlen);
+    enif_mutex_unlock(state->controller_lock);
     return ret;
 }
 
@@ -620,17 +627,17 @@ static ERL_NIF_TERM sasl_srv_done(ErlNifEnv* env, int UNUSED(argc), const ERL_NI
     if ((!enif_get_resource(
             env, argv[0], sasl_server_connection_nif_resource_type, (void**)&state))) {
         return enif_make_badarg(env);
-    } else if (!sasl_auth_process_check(env, state)) {
-        return enif_raise_exception(env, ATOM_NOT_CONTROLLING_PROCESS);
+    }
+    ERL_NIF_TERM check = check_connection(env, state, NULL);
+    if (check != ATOM_OK) {
+        return check;
     }
 
     enif_mutex_lock(state->controller_lock);
     sasl_dispose(&state->conn);
-    enif_mutex_unlock(state->controller_lock);
     state->conn = NULL;
-
-    enif_mutex_destroy(state->controller_lock);
-    state->controller_lock = NULL;
+    enif_mutex_unlock(state->controller_lock);
+    // Keep the controller lock until the resource is destroyed.
 
     enif_free(state->principal);
     state->principal = NULL;
@@ -830,7 +837,7 @@ static ErlNifFunc nif_funcs[]
           { "sasl_client_step", 2, sasl_cli_step, ERL_NIF_DIRTY_JOB_CPU_BOUND },
           { "sasl_client_done", 1, sasl_cli_done, ERL_NIF_DIRTY_JOB_CPU_BOUND },
           { "sasl_kinit", 3, sasl_kinit, ERL_NIF_DIRTY_JOB_CPU_BOUND },
-          { "sasl_server_new", 3, sasl_srv_new, ERL_NIF_DIRTY_JOB_CPU_BOUND },
+          { "sasl_server_new", 4, sasl_srv_new, ERL_NIF_DIRTY_JOB_CPU_BOUND },
           { "sasl_server_start", 2, sasl_srv_start, ERL_NIF_DIRTY_JOB_CPU_BOUND },
           { "sasl_server_step", 2, sasl_srv_step, ERL_NIF_DIRTY_JOB_CPU_BOUND },
           { "sasl_server_done", 1, sasl_srv_done, ERL_NIF_DIRTY_JOB_CPU_BOUND },

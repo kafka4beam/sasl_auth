@@ -17,6 +17,7 @@
     client_done/1,
     server_new/2,
     server_new/3,
+    server_new/4,
     server_start/2,
     server_step/2,
     server_done/1,
@@ -274,35 +275,48 @@ server_new(ServiceName, Principal) ->
     {ok, state()}
     | {error, sasl_code()}.
 server_new(ServiceName, Principal, ServerFQDN) ->
+    server_new(ServiceName, Principal, ServerFQDN, #{}).
+
+%% @doc Set return_username to true to include the canonical SASL authorization
+%% identity in the final sasl_ok result. An empty host uses the default hostname.
+-spec server_new(service_name(), principal(), host(), #{return_username => boolean()}) ->
+    {ok, state()} | {error, sasl_code()}.
+server_new(ServiceName, Principal, ServerFQDN, Options) ->
+    ReturnUsername =
+        case Options of
+            #{return_username := true} when map_size(Options) =:= 1 -> 1;
+            #{return_username := false} when map_size(Options) =:= 1 -> 0;
+            #{} when map_size(Options) =:= 0 -> 0;
+            _ -> error(badarg)
+        end,
     ServiceName0 = null_terminate(ServiceName),
     Principal0 = null_terminate(Principal),
     ServerFQDN0 = null_terminate(ServerFQDN),
-    case sasl_server_new(ServiceName0, ServerFQDN0, Principal0) of
+    case sasl_server_new(ServiceName0, ServerFQDN0, Principal0, ReturnUsername) of
         {ok, _} = Ret ->
             Ret;
         {error, Code} ->
             {error, code_to_atom(Code)}
     end.
 
--spec server_start(State :: state(), binary()) ->
-    {ok, {sasl_code(), binary()}} | {error, {sasl_code(), binary()}}.
-server_start(State, ClientIn) ->
-    case sasl_server_start(State, ClientIn) of
-        {ok, {Code, Token}} ->
-            {ok, {code_to_atom(Code), Token}};
-        {error, {Code, Detail}} ->
-            {error, {code_to_atom(Code), strip_null_terminate(Detail)}}
-    end.
+-type server_result() ::
+    {ok, {sasl_code(), binary()} | {sasl_ok, binary(), binary()}}
+    | {error, {sasl_code(), binary()}}.
 
--spec server_step(state(), binary()) ->
-    {ok, {sasl_code(), binary()}} | {error, {sasl_code(), binary()}}.
+-spec server_start(state(), binary()) -> server_result().
+server_start(State, ClientIn) ->
+    server_result(sasl_server_start(State, ClientIn)).
+
+-spec server_step(state(), binary()) -> server_result().
 server_step(State, Token) ->
-    case sasl_server_step(State, Token) of
-        {ok, {Code, MaybeNewToken}} ->
-            {ok, {code_to_atom(Code), MaybeNewToken}};
-        {error, {Code, Detail}} ->
-            {error, {code_to_atom(Code), strip_null_terminate(Detail)}}
-    end.
+    server_result(sasl_server_step(State, Token)).
+
+server_result({ok, {Code, Token, Username}}) ->
+    {ok, {code_to_atom(Code), Token, Username}};
+server_result({ok, {Code, Token}}) ->
+    {ok, {code_to_atom(Code), Token}};
+server_result({error, {Code, Detail}}) ->
+    {error, {code_to_atom(Code), strip_null_terminate(Detail)}}.
 
 -spec server_done(state()) -> ok.
 server_done(State) ->
@@ -338,7 +352,7 @@ sasl_client_step(_State, _Token) -> not_loaded(?LINE).
 
 sasl_client_done(_State) -> not_loaded(?LINE).
 
-sasl_server_new(_Service, _ServerFQDN, _Principal) -> not_loaded(?LINE).
+sasl_server_new(_Service, _ServerFQDN, _Principal, _ReturnUsername) -> not_loaded(?LINE).
 
 sasl_server_start(_State, _Token) -> not_loaded(?LINE).
 
