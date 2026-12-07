@@ -311,8 +311,8 @@ server_start(State, ClientIn) ->
 server_step(State, Token) ->
     server_result(sasl_server_step(State, Token)).
 
-server_result({ok, {0, Token, Username}}) ->
-    {ok, {sasl_ok, Token, Username}};
+server_result({ok, {Code, Token, Username}}) ->
+    {ok, {code_to_atom(Code), Token, Username}};
 server_result({ok, {Code, Token}}) ->
     {ok, {code_to_atom(Code), Token}};
 server_result({error, {Code, Detail}}) ->
