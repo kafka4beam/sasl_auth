@@ -9,6 +9,15 @@ all() ->
         default_keytab_test,
         kinit_test,
         simple_test,
+        closed_connections_test,
+        owner_exit_test,
+        server_username_without_authzid_test,
+        server_username_different_authzid_test,
+        server_username_options_test,
+        server_username_enabled_test,
+        server_username_disabled_test,
+        server_empty_options_test,
+        server_username_not_controlling_process_test,
         custom_ccname,
         kinit_keytab_fail_test,
         kinit_invalid_principal_test,
@@ -65,6 +74,96 @@ kinit_test(Config) ->
 simple_test(Config) ->
     client_server_interaction(Config).
 
+%% Closing twice is allowed. Other operations on a closed handle report an error.
+closed_connections_test(Config) ->
+    {ok, Server} = setup_default_service(Config),
+    ok = sasl_auth:server_done(Server),
+    ServerClosed = sasl_auth:server_step(Server, <<>>),
+    ?assertMatch({error, {sasl_badparam, _}}, ServerClosed),
+    ?assertEqual(ServerClosed, sasl_auth:server_start(Server, <<>>)),
+    ok = sasl_auth:server_done(Server),
+
+    {ok, Client} = setup_default_client(Config),
+    ok = sasl_auth:client_done(Client),
+    ?assertMatch({error, {sasl_badparam, _}}, sasl_auth:client_listmech(Client)),
+    ?assertMatch({error, {sasl_badparam, _}}, sasl_auth:client_start(Client)),
+    ?assertMatch({error, {sasl_badparam, _}}, sasl_auth:client_step(Client, <<>>)),
+    ok = sasl_auth:client_done(Client).
+
+%% A fresh GSSAPI exchange succeeds after the sole owner of two open handles dies.
+owner_exit_test(Config) ->
+    Parent = self(),
+    {Owner, Ref} = spawn_monitor(fun() ->
+        {ok, Client} = setup_default_client(Config),
+        {ok, Server} = setup_default_service(Config),
+        %% Keep both handles reachable only from this process until it exits.
+        put(connections, {Client, Server}),
+        Parent ! {self(), ready},
+        receive
+            stop -> ok
+        end
+    end),
+    try
+        receive
+            {Owner, ready} -> exit(Owner, kill);
+            {'DOWN', Ref, process, Owner, Reason} -> ct:fail({setup_failed, Reason})
+        after 5000 -> ct:fail(owner_setup_timeout)
+        end,
+        receive
+            {'DOWN', Ref, process, Owner, killed} -> ok
+        after 5000 -> ct:fail(owner_exit_timeout)
+        end
+    after
+        exit(Owner, kill)
+    end,
+    %% Server setup in the owner replaced the client credentials in the shared cache.
+    ok = sasl_auth:kinit(?config(user_keytab, Config), ?config(user_principal, Config)),
+    client_server_interaction(Config).
+
+%% An omitted authorization identity uses the canonical name of the authenticated client.
+server_username_without_authzid_test(Config) ->
+    client_server_interaction([{options, #{return_username => true}}, {authzid, <<>>} | Config]).
+
+%% The default Cyrus policy rejects a different requested authorization identity.
+server_username_different_authzid_test(Config) ->
+    client_server_interaction([
+        {options, #{return_username => true}}, {authzid, <<"other-user">>} | Config
+    ]).
+
+%% An opted-in server receives the canonical username with its final token.
+server_username_enabled_test(Config) ->
+    client_server_interaction([{options, #{return_username => true}} | Config]).
+
+%% Explicitly disabling the option preserves the original two-element result.
+server_username_disabled_test(Config) ->
+    client_server_interaction([{options, #{return_username => false}} | Config]).
+
+%% An empty options map uses the same result shape as server_new/3.
+server_empty_options_test(Config) ->
+    client_server_interaction([{options, #{}} | Config]).
+
+%% Reject unknown options and non-boolean return_username values at setup.
+server_username_options_test(_Config) ->
+    ?assertError(
+        badarg, sasl_auth:server_new("service", "principal", <<>>, #{return_username => 1})
+    ),
+    ?assertError(badarg, sasl_auth:server_new("service", "principal", <<>>, #{unknown => true})).
+
+%% Only the owner can start authentication, even on a closed handle.
+server_username_not_controlling_process_test(Config) ->
+    {ok, SrvConn} = setup_default_service(Config),
+    assert_not_controlling_process(SrvConn),
+    ok = sasl_auth:server_done(SrvConn),
+    assert_not_controlling_process(SrvConn).
+
+assert_not_controlling_process(SrvConn) ->
+    {Pid, Ref} = spawn_monitor(fun() -> sasl_auth:server_start(SrvConn, <<>>) end),
+    receive
+        {'DOWN', Ref, process, Pid, {not_controlling_process, _}} -> ok;
+        {'DOWN', Ref, process, Pid, Reason} -> ct:fail({unexpected_exit, Reason})
+    after 5000 -> ct:fail(timeout)
+    end.
+
 custom_ccname(Config) ->
     client_server_interaction(Config).
 
@@ -77,8 +176,21 @@ client_server_interaction(Config) ->
     {ok, {sasl_continue, ClientToken1}} = sasl_auth:client_step(CliConn, ServerToken),
     {ok, {sasl_continue, ServerToken2}} = sasl_auth:server_step(SrvConn, ClientToken1),
     {ok, {sasl_ok, ClientToken2}} = sasl_auth:client_step(CliConn, ServerToken2),
-    {ok, {sasl_ok, ServerToken3}} = sasl_auth:server_step(SrvConn, ClientToken2),
-    ?assertEqual(<<"">>, ServerToken3),
+    case proplists:get_value(authzid, Config) of
+        <<"other-user">> ->
+            ?assertMatch({error, {sasl_badauth, _}}, sasl_auth:server_step(SrvConn, ClientToken2));
+        _ ->
+            Options = proplists:get_value(options, Config, #{}),
+            Expected =
+                case maps:get(return_username, Options, false) of
+                    true ->
+                        [User | _] = binary:split(?config(user_principal, Config), <<"@">>),
+                        {sasl_ok, <<>>, User};
+                    false ->
+                        {sasl_ok, <<>>}
+                end,
+            ?assertEqual({ok, Expected}, sasl_auth:server_step(SrvConn, ClientToken2))
+    end,
     ok = sasl_auth:server_done(SrvConn),
     ok = sasl_auth:client_done(CliConn),
     ok.
@@ -157,7 +269,8 @@ setup_default_client(Config) ->
     Host = ?config(server_host, Config),
     Service = ?config(service, Config),
     [User | _] = binary:split(Principal, <<"@">>),
-    sasl_auth:client_new(Service, Host, Principal, User).
+    Authzid = proplists:get_value(authzid, Config, User),
+    sasl_auth:client_new(Service, Host, Principal, Authzid).
 
 setup_default_service(Config) ->
     Service = ?config(service, Config),
@@ -165,7 +278,10 @@ setup_default_service(Config) ->
     ServicePrincipal = ?config(service_principal, Config),
     Host = ?config(server_host, Config),
     ok = sasl_auth:kinit(ServiceKeyTab, ServicePrincipal),
-    sasl_auth:server_new(Service, ServicePrincipal, Host).
+    case proplists:get_value(options, Config) of
+        undefined -> sasl_auth:server_new(Service, ServicePrincipal, Host);
+        Opts -> sasl_auth:server_new(Service, ServicePrincipal, Host, Opts)
+    end.
 
 get_env(Key, Env) ->
     case list_to_binary(os:getenv(Env, "")) of

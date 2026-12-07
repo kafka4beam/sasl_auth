@@ -107,6 +107,35 @@ steps outlines what needs to be done:
    `rebar3 ct`
 
 
+## Server user name
+
+Pass `#{return_username => true}` when creating a server connection to receive
+the user name in the successful result of either `server_start/2` or
+`server_step/2`:
+
+```erlang
+{ok, Conn} = sasl_auth:server_new(Service, Principal, Host, #{return_username => true}).
+```
+
+With this option the final result is `{ok, {sasl_ok, Token, Username}}`, where
+`Username` is a binary. If Cyrus cannot provide the name, the call returns an
+error. With the default options, success returns `{ok, {sasl_ok, Token}}`.
+Continuation tokens always use `{ok, {sasl_continue, Token}}`.
+Call `server_done/1` when the exchange finishes.
+
+The name is the canonical authorization identity returned by Cyrus SASL's
+`SASL_USERNAME` property. When a client sends an authorization identity,
+Cyrus checks it against its authorization policy before authentication
+succeeds. It can differ from the authentication identity if that policy
+allows proxy authorization. The wrapper does not configure a custom proxy
+authorization policy.
+
+For GSSAPI, Cyrus can remove `@REALM` for a principal in the server's local
+realm. The result is not necessarily a full Kerberos principal. The wrapper
+returns the name without further changes. See the Cyrus documentation for
+[`sasl_getprop`](https://www.cyrusimap.org/sasl/sasl/reference/manpages/library/sasl_getprop.html)
+and [GSSAPI names](https://www.cyrusimap.org/sasl/sasl/gssapi.html).
+
 ## References
 
 ### `sasl_auth`
