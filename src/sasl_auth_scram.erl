@@ -341,9 +341,11 @@ parse_authzid(<<>>, Attributes) ->
 parse_authzid(<<"a=", AuthzID0/binary>>, Attributes) when
     AuthzID0 =/= <<>>
 ->
-    case replace_escape_sequence(AuthzID0) of
+    case decode_saslname(AuthzID0) of
         {ok, AuthzID} ->
-            {ok, Attributes#{authzid => AuthzID}}
+            {ok, Attributes#{authzid => AuthzID}};
+        {error, Reason} ->
+            {error, Reason}
     end;
 parse_authzid(_, _) ->
     {error, 'other-error'}.
@@ -351,9 +353,11 @@ parse_authzid(_, _) ->
 parse_username(<<"n=", Username0/binary>>, Attributes) when
     Username0 =/= <<>>
 ->
-    case replace_escape_sequence(Username0) of
+    case decode_saslname(Username0) of
         {ok, Username} ->
-            {ok, Attributes#{username => Username}}
+            {ok, Attributes#{username => Username}};
+        {error, Reason} ->
+            {error, Reason}
     end;
 parse_username(_, _) ->
     {error, 'other-error'}.
@@ -460,23 +464,35 @@ skip_extensions([Chunk | More], Parser) ->
             skip_extensions(More, Parser)
     end.
 
-replace_escape_sequence(SaslName) ->
-    Chunks = binary:split(SaslName, <<"=">>, [global]),
-    NChunks = replace_escape_sequence(Chunks, []),
-    {ok, iolist_to_binary(NChunks)}.
+%% saslname = 1*(value-safe-char / "=2C" / "=3D")
+%% value-safe-char = any UTF-8 character except NUL, "=" and ","
+%% A "," is sent as "=2C" and a "=" as "=3D" (RFC 5802, section 5.1).
+%% The server MUST fail the authentication if "=" is not followed by "2C" or "3D".
+%% A NUL is rejected too, as the grammar does not allow it.
+decode_saslname(SaslName) ->
+    decode_saslname(SaslName, <<>>).
 
-replace_escape_sequence([], Acc) ->
-    lists:reverse(Acc);
-replace_escape_sequence([<<"2C">> | More], Acc) ->
-    replace_escape_sequence(More, [<<",">> | Acc]);
-replace_escape_sequence([<<"3D">> | More], Acc) ->
-    replace_escape_sequence(More, [<<"=">> | Acc]);
-replace_escape_sequence([Other | More], Acc) ->
-    replace_escape_sequence(More, [Other | Acc]).
+decode_saslname(<<"=2C", Rest/binary>>, Acc) ->
+    decode_saslname(Rest, <<Acc/binary, ",">>);
+decode_saslname(<<"=3D", Rest/binary>>, Acc) ->
+    decode_saslname(Rest, <<Acc/binary, "=">>);
+decode_saslname(<<"=", _/binary>>, _Acc) ->
+    {error, 'invalid-username-encoding'};
+decode_saslname(<<0, _/binary>>, _Acc) ->
+    {error, 'invalid-username-encoding'};
+decode_saslname(<<Char, Rest/binary>>, Acc) ->
+    decode_saslname(Rest, <<Acc/binary, Char>>);
+decode_saslname(<<>>, Acc) ->
+    {ok, Acc}.
+
+%% Escape "=" first, so that the "=" of "=2C" is not escaped again.
+encode_saslname(Name) ->
+    Name1 = binary:replace(iolist_to_binary(Name), <<"=">>, <<"=3D">>, [global]),
+    binary:replace(Name1, <<",">>, <<"=2C">>, [global]).
 
 %% client-first-message-bare = [reserved-mext ","] userame "," nonce ["," extensions]
 client_first_message_bare(Username) ->
-    iolist_to_binary(["n=", Username, ",r=", nonce()]).
+    iolist_to_binary(["n=", encode_saslname(Username), ",r=", nonce()]).
 
 client_final_message_without_proof(Nonce) ->
     iolist_to_binary(["c=", base64:encode(gs2_header()), ",r=", Nonce]).
